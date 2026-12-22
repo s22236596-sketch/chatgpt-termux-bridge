@@ -1,9 +1,13 @@
+import hmac
 import json
 import os
+import resource
+import threading
 import time
 import uuid
 from typing import Any, Dict, Iterable, List, Optional
 
+import psutil
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -30,6 +34,15 @@ _load_started = time.perf_counter()
 _model_error: Optional[str] = None
 _model: Optional[Llama] = None
 _last_request: Dict[str, Any] = {}
+_model_lock = threading.Lock()
+_process = psutil.Process()
+
+
+def _memory_metrics() -> Dict[str, int]:
+    return {
+        "process_rss_bytes": _process.memory_info().rss,
+        "process_peak_rss_bytes": int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024),
+    }
 
 try:
     _model = Llama(
@@ -37,7 +50,7 @@ try:
         n_ctx=N_CTX,
         n_threads=N_THREADS,
         n_batch=N_BATCH,
-        chat_format="chatml",
+        chat_format="chatml-function-calling",
         verbose=False,
     )
 except Exception as exc:  # surfaced by /health rather than hiding startup failure
@@ -58,6 +71,9 @@ class ChatRequest(BaseModel):
     stream: bool = False
     top_p: float = Field(0.9, ge=0.0, le=1.0)
     stop: Optional[List[str]] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+    response_format: Optional[Dict[str, Any]] = None
 
 
 def _check_auth(authorization: Optional[str], x_api_key: Optional[str]) -> None:
@@ -66,7 +82,7 @@ def _check_auth(authorization: Optional[str], x_api_key: Optional[str]) -> None:
     supplied = x_api_key or ""
     if authorization and authorization.lower().startswith("bearer "):
         supplied = authorization[7:].strip()
-    if supplied != API_KEY:
+    if not hmac.compare_digest(supplied, API_KEY):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
@@ -87,6 +103,7 @@ def _usage(prompt_tokens: int, completion_tokens: int) -> Dict[str, int]:
 @app.get("/health")
 def health() -> JSONResponse:
     ready = _model is not None
+    memory = psutil.virtual_memory()
     payload = {
         "status": "ok" if ready else "error",
         "ready": ready,
@@ -96,6 +113,12 @@ def health() -> JSONResponse:
         "context_size": N_CTX,
         "n_threads": N_THREADS,
         "model_load_seconds": round(_model_load_seconds, 3),
+        "cpu_count": os.cpu_count() or 1,
+        "system_cpu_percent": psutil.cpu_percent(interval=None),
+        "system_memory_total_bytes": memory.total,
+        "system_memory_available_bytes": memory.available,
+        **_memory_metrics(),
+        "last_request": _last_request or None,
     }
     if _model_error:
         payload["error"] = _model_error
@@ -108,48 +131,73 @@ def models(authorization: Optional[str] = Header(default=None), x_api_key: Optio
     return {"object": "list", "data": [{"id": MODEL_ID, "object": "model", "owned_by": "Qwen"}]}
 
 
-def _completion(req: ChatRequest) -> Dict[str, Any]:
+def _validate_request(req: ChatRequest) -> None:
+    if req.model != MODEL_ID:
+        raise HTTPException(status_code=404, detail=f"Model not found: {req.model}")
+    if req.max_tokens > N_CTX:
+        raise HTTPException(status_code=400, detail=f"max_tokens must not exceed configured context size ({N_CTX})")
     if _model is None:
         raise HTTPException(status_code=503, detail={"message": "Model failed to load", "error": _model_error})
+
+
+def _model_request(req: ChatRequest, stream: bool) -> Any:
+    _validate_request(req)
+    kwargs: Dict[str, Any] = {
+        "messages": _messages(req),
+        "temperature": req.temperature,
+        "top_p": req.top_p,
+        "max_tokens": req.max_tokens,
+        "stop": req.stop,
+        "stream": stream,
+    }
+    if req.tools is not None:
+        kwargs["tools"] = req.tools
+    if req.tool_choice is not None:
+        kwargs["tool_choice"] = req.tool_choice
+    if req.response_format is not None:
+        kwargs["response_format"] = req.response_format
+    return _model.create_chat_completion(**kwargs)
+
+
+def _completion(req: ChatRequest) -> Dict[str, Any]:
+    _validate_request(req)
     started = time.perf_counter()
-    result = _model.create_chat_completion(
-        messages=_messages(req),
-        temperature=req.temperature,
-        top_p=req.top_p,
-        max_tokens=req.max_tokens,
-        stop=req.stop,
-        stream=False,
-    )
+    with _model_lock:
+        _process.cpu_percent(interval=None)
+        result = _model_request(req, stream=False)
     elapsed = max(time.perf_counter() - started, 1e-9)
+    process_cpu_percent = _process.cpu_percent(interval=None)
     choice = result["choices"][0]
-    text = choice["message"]["content"]
+    message = choice["message"]
+    text = message.get("content") or ""
     completion_tokens = int(result.get("usage", {}).get("completion_tokens", max(1, len(text.split()))))
-    _last_request.update({"elapsed_seconds": elapsed, "tokens_per_second": completion_tokens / elapsed, "completion_tokens": completion_tokens})
+    memory_metrics = _memory_metrics()
+    _last_request.update({"elapsed_seconds": round(elapsed, 3), "tokens_per_second": round(completion_tokens / elapsed, 3), "completion_tokens": completion_tokens, "process_cpu_percent": process_cpu_percent, **memory_metrics, "system_cpu_percent": psutil.cpu_percent(interval=None)})
     return {
         "id": "chatcmpl-" + uuid.uuid4().hex,
         "object": "chat.completion",
         "created": int(time.time()),
         "model": MODEL_ID,
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": choice.get("finish_reason", "stop")}],
+        "choices": [{"index": 0, "message": message, "finish_reason": choice.get("finish_reason", "stop")}],
         "usage": result.get("usage", _usage(0, completion_tokens)),
-        "metrics": {"elapsed_seconds": round(elapsed, 3), "tokens_per_second": round(completion_tokens / elapsed, 3)},
+        "metrics": {"elapsed_seconds": round(elapsed, 3), "tokens_per_second": round(completion_tokens / elapsed, 3), "process_cpu_percent": process_cpu_percent, **memory_metrics},
     }
 
 
 @app.post("/v1/chat/completions")
 def chat_completions(req: ChatRequest, authorization: Optional[str] = Header(default=None), x_api_key: Optional[str] = Header(default=None)):
     _check_auth(authorization, x_api_key)
+    _validate_request(req)
     if req.stream:
         # Stream chunks from the llama.cpp iterator while preserving OpenAI SSE shape.
-        if _model is None:
-            raise HTTPException(status_code=503, detail={"message": "Model failed to load", "error": _model_error})
         def events() -> Iterable[str]:
-            stream = _model.create_chat_completion(messages=_messages(req), temperature=req.temperature, top_p=req.top_p, max_tokens=req.max_tokens, stop=req.stop, stream=True)
             response_id = "chatcmpl-" + uuid.uuid4().hex
-            for chunk in stream:
-                delta = chunk.get("choices", [{}])[0].get("delta", {})
-                data = {"id": response_id, "object": "chat.completion.chunk", "created": int(time.time()), "model": MODEL_ID, "choices": [{"index": 0, "delta": delta, "finish_reason": chunk.get("choices", [{}])[0].get("finish_reason")}]}
-                yield "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
+            with _model_lock:
+                stream = _model_request(req, stream=True)
+                for chunk in stream:
+                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                    data = {"id": response_id, "object": "chat.completion.chunk", "created": int(time.time()), "model": MODEL_ID, "choices": [{"index": 0, "delta": delta, "finish_reason": chunk.get("choices", [{}])[0].get("finish_reason")}]}
+                    yield "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
             yield "data: [DONE]\n\n"
         return StreamingResponse(events(), media_type="text/event-stream")
     return _completion(req)

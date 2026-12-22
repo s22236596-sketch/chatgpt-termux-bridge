@@ -32,6 +32,8 @@ jobs:
         run: python3 -m pip install --upgrade pip && CMAKE_ARGS='-DGGML_NATIVE=OFF' python3 -m pip install -r requirements.txt
       - name: Download and merge official Q4_K_M model
         run: bash scripts/download_model.sh
+      - name: Run API tests against the real model
+        run: PYTHONPATH=. python3 -m pytest -q
       - name: Measure model and system resources
         run: |
           python3 - <<'PY'
