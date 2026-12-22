@@ -1,0 +1,60 @@
+name: Qwen 7B CPU API test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  inference-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      MODEL_DIR: models
+      MODEL_PATH: models/qwen2.5-7b-instruct-q4_k_m.gguf
+      API_KEY: ${{ secrets.QWEN_API_KEY }}
+      N_CTX: 4096
+      N_THREADS: 2
+      N_BATCH: 256
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake python3-dev
+      - name: Build llama.cpp tools
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama.cpp/build -DGGML_NATIVE=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build /tmp/llama.cpp/build --config Release -j2 --target llama-gguf-split
+          echo "/tmp/llama.cpp/build/bin" >> "$GITHUB_PATH"
+      - name: Install Python dependencies
+        run: python3 -m pip install --upgrade pip && CMAKE_ARGS='-DGGML_NATIVE=OFF' python3 -m pip install -r requirements.txt
+      - name: Download and merge official Q4_K_M model
+        run: bash scripts/download_model.sh
+      - name: Measure model and system resources
+        run: |
+          python3 - <<'PY'
+          import json, os, psutil
+          p=psutil.virtual_memory()
+          print(json.dumps({'ram_total_bytes': p.total, 'ram_available_bytes': p.available, 'cpu_count': psutil.cpu_count()}, indent=2))
+          print('model_bytes=', os.path.getsize(os.environ['MODEL_PATH']))
+          PY
+      - name: Start API
+        run: |
+          export API_KEY="${API_KEY:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')}"
+          nohup python3 -m uvicorn app.server:app --host 127.0.0.1 --port 8000 > api.log 2>&1 &
+          echo $! > api.pid
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:8000/health && break || sleep 2; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health)" = 200
+          echo "API_KEY=$API_KEY" >> "$GITHUB_ENV"
+      - name: Authenticated API and Hinglish benchmark
+        run: python3 scripts/benchmark.py
+      - name: Upload measurements and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwen-api-measurements
+          path: |
+            benchmark-results.json
+            api.log
