@@ -33,7 +33,7 @@ jobs:
           cmake --build /tmp/llama.cpp/build --config Release -j2 --target llama-gguf-split
           echo "/tmp/llama.cpp/build/bin" >> "$GITHUB_PATH"
       - name: Install Python dependencies
-        run: python3 -m pip install --upgrade pip && CMAKE_ARGS='-DGGML_NATIVE=OFF' python3 -m pip install -r requirements.txt
+        run: python3 -m pip install --upgrade pip && python3 -m pip install --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu -r requirements.txt
       - name: Download and merge official Q4_K_M model
         run: bash scripts/download_model.sh
       - name: Run API tests against the real model
